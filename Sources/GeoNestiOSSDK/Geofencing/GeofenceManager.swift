@@ -14,21 +14,39 @@ final class GeofenceManager: NSObject {
     private let manager = CLLocationManager()
     private var allFences: [Geofence] = []
 
+    /// Fence id → time the device was first seen inside. Persisted so a background
+    /// relaunch still knows how long the user has been inside (needed for dwell).
+    private var insideSince: [String: Date] = [:]
+    /// Fence id → time an event was last sent, used to honour `cooldown_minutes`.
+    private var lastSent: [String: Date] = [:]
+    /// Fences whose dwell event was already sent for the current visit.
+    private var dwellSent: Set<String> = []
+    /// Pending in-app dwell timers, cancelled on exit.
+    private var dwellTasks: [String: Task<Void, Never>] = [:]
+    private var isTrackingForDwell = false
+
     private static let cacheKey = "GeoNest.cachedGeofences"
+    private static let insideKey = "GeoNest.insideSince"
+    private static let lastSentKey = "GeoNest.lastSent"
+    private static let dwellSentKey = "GeoNest.dwellSent"
     /// iOS monitors at most 20 regions per app.
     private static let maxRegions = 20
 
     override init() {
         super.init()
         manager.delegate = self
+        loadState()
     }
 
     func startMonitoring(_ fences: [Geofence]) {
         allFences = fences.filter(\.isMonitorable)
+        log("monitoring \(allFences.count)/\(fences.count) fences: \(allFences.map(\.displayName))")
         saveCache()
         manager.requestAlwaysAuthorization()
         manager.startMonitoringSignificantLocationChanges()
-        refreshMonitoredRegions(near: manager.location)
+        // Force a fresh state check: the user may already be inside a fence, and iOS
+        // only reports crossings, never "you were already inside" on its own.
+        refreshMonitoredRegions(near: manager.location, forceStateCheck: true)
     }
 
     /// Reloads cached fences after iOS relaunches the app in the background for a region event.
@@ -40,34 +58,169 @@ final class GeofenceManager: NSObject {
         else { return }
         allFences = fences
         manager.startMonitoringSignificantLocationChanges()
+        updateDwellTracking()
     }
 
     func stopAll() {
         manager.monitoredRegions.forEach { manager.stopMonitoring(for: $0) }
         manager.stopMonitoringSignificantLocationChanges()
+        dwellTasks.values.forEach { $0.cancel() }
+        dwellTasks = [:]
         allFences = []
+        insideSince = [:]
+        lastSent = [:]
+        dwellSent = []
+        updateDwellTracking()
         UserDefaults.standard.removeObject(forKey: Self.cacheKey)
+        saveState()
     }
 
-    // Monitor only the 20 nearest fences, re-evaluated on each significant location change.
-    private func refreshMonitoredRegions(near location: CLLocation?) {
-        manager.monitoredRegions.forEach { manager.stopMonitoring(for: $0) }
+    // MARK: - Region bookkeeping
+
+    /// Monitors only the 20 nearest fences. Regions that stay in the set are left alone,
+    /// because restarting a region resets iOS's inside/outside state for it.
+    private func refreshMonitoredRegions(near location: CLLocation?, forceStateCheck: Bool = false) {
         let sorted = location.map { loc in
             allFences.sorted { $0.location.distance(from: loc) < $1.location.distance(from: loc) }
         } ?? allFences
-        sorted.prefix(Self.maxRegions).forEach { manager.startMonitoring(for: $0.region) }
-    }
+        let wanted = Array(sorted.prefix(Self.maxRegions))
+        let wantedIds = Set(wanted.map(\.identifier))
 
-    private func saveCache() {
-        if let data = try? JSONEncoder().encode(allFences) {
-            UserDefaults.standard.set(data, forKey: Self.cacheKey)
+        for region in manager.monitoredRegions where !wantedIds.contains(region.identifier) {
+            manager.stopMonitoring(for: region)
+        }
+        let monitoredIds = Set(manager.monitoredRegions.map(\.identifier))
+        for fence in wanted {
+            let region = fence.region
+            if !monitoredIds.contains(fence.identifier) {
+                manager.startMonitoring(for: region)
+                manager.requestState(for: region)
+            } else if forceStateCheck {
+                manager.requestState(for: region)
+            }
         }
     }
 
-    fileprivate func handleRegion(_ identifier: String, type: GeofenceEventType) {
-        guard let api else { return }
+    private func fence(for identifier: String) -> Geofence? {
+        allFences.first { $0.identifier == identifier }
+    }
+
+    // MARK: - Enter / exit / dwell
+
+    fileprivate func handleInside(_ identifier: String) {
+        guard let fence = fence(for: identifier) else { return }
+        let firstSeen = insideSince[identifier] == nil
+        if firstSeen {
+            insideSince[identifier] = Date()
+            dwellSent.remove(identifier)
+            saveState()
+            log("inside \(fence.displayName)")
+        }
+
+        switch fence.event {
+        case .enter:
+            if firstSeen { send(.enter, for: fence) }
+        case .dwell:
+            checkDwell(fence)
+            scheduleDwellCheck(fence)
+        case .exit:
+            break
+        }
+        updateDwellTracking()
+    }
+
+    fileprivate func handleOutside(_ identifier: String) {
+        guard insideSince.removeValue(forKey: identifier) != nil else { return }
+        dwellSent.remove(identifier)
+        dwellTasks.removeValue(forKey: identifier)?.cancel()
+        saveState()
+        if let fence = fence(for: identifier) {
+            log("outside \(fence.displayName)")
+            if fence.event == .exit { send(.exit, for: fence) }
+        }
+        updateDwellTracking()
+    }
+
+    /// Sends the dwell event once the user has been inside for `dwell_minutes`.
+    private func checkDwell(_ fence: Geofence) {
+        let id = fence.identifier
+        guard fence.event == .dwell,
+              !dwellSent.contains(id),
+              let since = insideSince[id] else { return }
+        let required = TimeInterval(max(fence.dwellMinutes ?? 0, 0) * 60)
+        guard Date().timeIntervalSince(since) >= required else { return }
+        dwellSent.insert(id)
+        dwellTasks.removeValue(forKey: id)?.cancel()
+        saveState()
+        send(.dwell, for: fence)
+        updateDwellTracking()
+    }
+
+    /// Foreground timer for dwell; background progress comes from location updates.
+    private func scheduleDwellCheck(_ fence: Geofence) {
+        let id = fence.identifier
+        guard dwellTasks[id] == nil, !dwellSent.contains(id), let since = insideSince[id] else { return }
+        let required = TimeInterval(max(fence.dwellMinutes ?? 0, 0) * 60)
+        let remaining = max(required - Date().timeIntervalSince(since), 0)
+        log("dwell for \(fence.displayName) fires in \(Int(remaining))s")
+        dwellTasks[id] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000) + 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.dwellTasks[id] = nil
+            self.checkDwell(fence)
+        }
+    }
+
+    /// While a dwell is pending, keep standard location updates on so the app keeps
+    /// running in the background (requires the `location` background mode).
+    private func updateDwellTracking() {
+        let pending = insideSince.keys.contains { id in
+            fence(for: id)?.event == .dwell && !dwellSent.contains(id)
+        }
+        guard pending != isTrackingForDwell else { return }
+        isTrackingForDwell = pending
+        if pending {
+            if Self.hasLocationBackgroundMode {
+                manager.allowsBackgroundLocationUpdates = true
+                manager.pausesLocationUpdatesAutomatically = false
+            }
+            manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+            manager.startUpdatingLocation()
+        } else {
+            manager.stopUpdatingLocation()
+            if Self.hasLocationBackgroundMode {
+                manager.allowsBackgroundLocationUpdates = false
+            }
+        }
+    }
+
+    private static var hasLocationBackgroundMode: Bool {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        return modes.contains("location")
+    }
+
+    private func send(_ type: GeofenceEventType, for fence: Geofence) {
+        let id = fence.identifier
+        if let last = lastSent[id], let cooldown = fence.cooldownMinutes, cooldown > 0,
+           Date().timeIntervalSince(last) < TimeInterval(cooldown * 60) {
+            log("\(type.rawValue) for \(fence.displayName) skipped: cooldown \(cooldown)m")
+            return
+        }
+        guard let api else { log("\(type.rawValue) not sent: SDK not configured"); return }
+        lastSent[id] = Date()
+        saveState()
         let location = manager.location
-        Task { try? await api.sendEvent(fenceId: identifier, type: type, location: location) }
+        log("sending \(type.rawValue) for \(fence.displayName)")
+        Task { [weak self] in
+            do {
+                try await api.sendEvent(fenceId: id, type: type, location: location)
+            } catch {
+                // Allow a retry on the next trigger instead of waiting out the cooldown.
+                self?.lastSent[id] = nil
+                self?.saveState()
+                self?.log("\(type.rawValue) for \(fence.displayName) failed: \(error)")
+            }
+        }
     }
 
     fileprivate func handleLocation(_ location: CLLocation) {
@@ -75,6 +228,46 @@ final class GeofenceManager: NSObject {
             Task { try? await api.sendUpdate(location: location) }   // /geofence/update
         }
         refreshMonitoredRegions(near: location)
+        // Fallback in case a region callback was missed: derive inside/outside from distance.
+        for fence in allFences {
+            let distance = location.distance(from: fence.location)
+            let radius = CLLocationDistance(fence.radiusM ?? 0)
+            if distance <= radius {
+                handleInside(fence.identifier)
+            } else if distance > radius + max(location.horizontalAccuracy, 0) {
+                handleOutside(fence.identifier)
+            }
+        }
+    }
+
+    // MARK: - Persistence
+
+    private func saveCache() {
+        if let data = try? JSONEncoder().encode(allFences) {
+            UserDefaults.standard.set(data, forKey: Self.cacheKey)
+        }
+    }
+
+    private func saveState() {
+        let defaults = UserDefaults.standard
+        defaults.set(insideSince.mapValues(\.timeIntervalSince1970), forKey: Self.insideKey)
+        defaults.set(lastSent.mapValues(\.timeIntervalSince1970), forKey: Self.lastSentKey)
+        defaults.set(Array(dwellSent), forKey: Self.dwellSentKey)
+    }
+
+    private func loadState() {
+        let defaults = UserDefaults.standard
+        let inside = defaults.dictionary(forKey: Self.insideKey) as? [String: Double] ?? [:]
+        let sent = defaults.dictionary(forKey: Self.lastSentKey) as? [String: Double] ?? [:]
+        insideSince = inside.mapValues(Date.init(timeIntervalSince1970:))
+        lastSent = sent.mapValues(Date.init(timeIntervalSince1970:))
+        dwellSent = Set(defaults.stringArray(forKey: Self.dwellSentKey) ?? [])
+    }
+
+    fileprivate func log(_ message: String) {
+        #if DEBUG
+        print("[GeoNest] \(message)")
+        #endif
     }
 }
 
@@ -83,16 +276,52 @@ final class GeofenceManager: NSObject {
 extension GeofenceManager: CLLocationManagerDelegate {
     nonisolated func locationManager(_ manager: CLLocationManager, didEnterRegion region: CLRegion) {
         let id = region.identifier
-        MainActor.assumeIsolated { handleRegion(id, type: .enter) }
+        MainActor.assumeIsolated { handleInside(id) }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
         let id = region.identifier
-        MainActor.assumeIsolated { handleRegion(id, type: .exit) }
+        MainActor.assumeIsolated { handleOutside(id) }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager,
+                                     didDetermineState state: CLRegionState, for region: CLRegion) {
+        let id = region.identifier
+        MainActor.assumeIsolated {
+            switch state {
+            case .inside: handleInside(id)
+            case .outside: handleOutside(id)
+            case .unknown: break
+            @unknown default: break
+            }
+        }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let location = locations.last else { return }
         MainActor.assumeIsolated { handleLocation(location) }
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        MainActor.assumeIsolated {
+            log("location authorization: \(status.rawValue)")
+            // Regions registered before permission was granted need their state re-checked.
+            if status == .authorizedAlways || status == .authorizedWhenInUse {
+                refreshMonitoredRegions(near: self.manager.location, forceStateCheck: true)
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager,
+                                     monitoringDidFailFor region: CLRegion?, withError error: Error) {
+        let id = region?.identifier ?? "nil"
+        let message = error.localizedDescription
+        MainActor.assumeIsolated { log("monitoring failed for \(id): \(message)") }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        let message = error.localizedDescription
+        MainActor.assumeIsolated { log("location error: \(message)") }
     }
 }
