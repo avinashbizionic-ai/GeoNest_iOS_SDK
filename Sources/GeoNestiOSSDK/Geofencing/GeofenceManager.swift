@@ -223,10 +223,9 @@ final class GeofenceManager: NSObject {
         }
     }
 
+    /// Location is only used locally to detect inside/outside; the backend only
+    /// receives `/geofence/event` calls, never a per-update location ping.
     fileprivate func handleLocation(_ location: CLLocation) {
-        if let api {
-            Task { try? await api.sendUpdate(location: location) }   // /geofence/update
-        }
         refreshMonitoredRegions(near: location)
         // Fallback in case a region callback was missed: derive inside/outside from distance.
         for fence in allFences {
