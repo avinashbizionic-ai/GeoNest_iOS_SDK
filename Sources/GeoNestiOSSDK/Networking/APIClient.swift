@@ -33,9 +33,16 @@ struct APIClient: Sendable {
         _ = try await send(path: Endpoint.register, method: "POST", body: body)
     }
 
-    /// Profile changes (email/phone) after registration.
+    /// Profile changes after registration. This is the only caller of `/geofence/update`,
+    /// and it sends exactly `app_api_key`, `device_id`, `user_id`, `email` and `phone`.
     func updateUser(_ user: GeoNestUser) async throws {
-        _ = try await send(path: Endpoint.update, method: "POST", body: userFields(user))
+        let body: [String: Any] = [
+            "device_id": user.deviceId,
+            "user_id": user.userId,
+            "email": user.email ?? "",
+            "phone": user.phone ?? "",
+        ]
+        _ = try await send(path: Endpoint.update, method: "POST", body: body)
     }
 
     func fetchGeofences() async throws -> [Geofence] {
@@ -59,15 +66,6 @@ struct APIClient: Sendable {
             "occurred_at": formatter.string(from: Date()),
         ]
         _ = try await send(path: Endpoint.event, method: "POST", body: body, asJSON: true)
-    }
-
-    func sendUpdate(location: CLLocation) async throws {
-        var body: [String: Any] = [
-            "latitude": location.coordinate.latitude,
-            "longitude": location.coordinate.longitude,
-        ]
-        if let user { body.merge(userFields(user)) { current, _ in current } }
-        _ = try await send(path: Endpoint.update, method: "POST", body: body)
     }
 
     private func userFields(_ user: GeoNestUser) -> [String: Any] {
