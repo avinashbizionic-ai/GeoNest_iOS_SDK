@@ -18,6 +18,10 @@ let package = Package(
         // Targets can depend on other targets in this package and products from dependencies.
         .target(
             name: "GeoNestiOSSDK",
+            resources: [
+                // Apple privacy manifest (required-reason APIs and collected data).
+                .copy("PrivacyInfo.xcprivacy"),
+            ],
             swiftSettings: [
                 .enableUpcomingFeature("ApproachableConcurrency"),
             ],
