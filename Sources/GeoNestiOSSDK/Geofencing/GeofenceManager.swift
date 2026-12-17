@@ -115,6 +115,8 @@ final class GeofenceManager: NSObject {
             dwellSent.remove(identifier)
             saveState()
             log("inside \(fence.displayName)")
+        } else if fence.event == .dwell, dwellSent.contains(identifier) {
+            log("still inside \(fence.displayName); dwell already sent for this visit")
         }
 
         switch fence.event {
@@ -287,6 +289,7 @@ extension GeofenceManager: CLLocationManagerDelegate {
                                      didDetermineState state: CLRegionState, for region: CLRegion) {
         let id = region.identifier
         MainActor.assumeIsolated {
+            log("region \(id) state: \(state == .inside ? "inside" : state == .outside ? "outside" : "unknown")")
             switch state {
             case .inside: handleInside(id)
             case .outside: handleOutside(id)
