@@ -21,6 +21,10 @@ final class GeofenceManager: NSObject {
     private var lastSent: [String: Date] = [:]
     /// Fences whose dwell event was already sent for the current visit.
     private var dwellSent: Set<String> = []
+    /// Fences with a dwell POST in progress, so location updates don't send it twice.
+    private var dwellInFlight: Set<String> = []
+    /// Fence id → earliest time to retry a dwell whose POST failed.
+    private var dwellRetryAfter: [String: Date] = [:]
     /// Pending in-app dwell timers, cancelled on exit.
     private var dwellTasks: [String: Task<Void, Never>] = [:]
     private var isTrackingForDwell = false
@@ -31,6 +35,11 @@ final class GeofenceManager: NSObject {
     private static let dwellSentKey = "GeoNest.dwellSent"
     /// iOS monitors at most 20 regions per app.
     private static let maxRegions = 20
+    /// A visit older than this is treated as a new one. Covers exits iOS never
+    /// reported (app suspended), so yesterday's visit can't block today's dwell.
+    static let maxVisitAge: TimeInterval = 12 * 60 * 60
+    /// Wait between retries of a failed dwell POST.
+    private static let dwellRetryDelay: TimeInterval = 60
 
     override init() {
         super.init()
@@ -58,6 +67,12 @@ final class GeofenceManager: NSObject {
         else { return }
         allFences = fences
         manager.startMonitoringSignificantLocationChanges()
+        // A dwell may have come due while the app was suspended or terminated.
+        for id in insideSince.keys {
+            guard let fence = fence(for: id), fence.event == .dwell else { continue }
+            checkDwell(fence)
+            scheduleDwellCheck(fence)
+        }
         updateDwellTracking()
     }
 
@@ -70,6 +85,8 @@ final class GeofenceManager: NSObject {
         insideSince = [:]
         lastSent = [:]
         dwellSent = []
+        dwellInFlight = []
+        dwellRetryAfter = [:]
         updateDwellTracking()
         UserDefaults.standard.removeObject(forKey: Self.cacheKey)
         saveState()
@@ -109,6 +126,7 @@ final class GeofenceManager: NSObject {
 
     fileprivate func handleInside(_ identifier: String) {
         guard let fence = fence(for: identifier) else { return }
+        expireStaleVisits()
         let firstSeen = insideSince[identifier] == nil
         if firstSeen {
             insideSince[identifier] = Date()
@@ -134,6 +152,7 @@ final class GeofenceManager: NSObject {
     fileprivate func handleOutside(_ identifier: String) {
         guard insideSince.removeValue(forKey: identifier) != nil else { return }
         dwellSent.remove(identifier)
+        dwellRetryAfter[identifier] = nil
         dwellTasks.removeValue(forKey: identifier)?.cancel()
         saveState()
         if let fence = fence(for: identifier) {
@@ -144,18 +163,53 @@ final class GeofenceManager: NSObject {
     }
 
     /// Sends the dwell event once the user has been inside for `dwell_minutes`.
+    /// The visit is only marked as sent after the POST succeeds, so a failed
+    /// request (e.g. the app was suspended mid-request) is retried.
     private func checkDwell(_ fence: Geofence) {
         let id = fence.identifier
         guard fence.event == .dwell,
               !dwellSent.contains(id),
+              !dwellInFlight.contains(id),
               let since = insideSince[id] else { return }
+        if let retryAfter = dwellRetryAfter[id], Date() < retryAfter { return }
         let required = TimeInterval(max(fence.dwellMinutes ?? 0, 0) * 60)
         guard Date().timeIntervalSince(since) >= required else { return }
-        dwellSent.insert(id)
+        dwellInFlight.insert(id)
         dwellTasks.removeValue(forKey: id)?.cancel()
+        send(.dwell, for: fence) { [weak self] outcome in
+            guard let self else { return }
+            self.dwellInFlight.remove(id)
+            // The user left while the request was in flight; that visit is over.
+            guard self.insideSince[id] == since else { return }
+            switch outcome {
+            case .sent, .skipped:
+                self.dwellSent.insert(id)
+                self.dwellRetryAfter[id] = nil
+                self.saveState()
+            case .failed:
+                // Retried on the next location update or region event.
+                self.dwellRetryAfter[id] = Date().addingTimeInterval(Self.dwellRetryDelay)
+            }
+            self.updateDwellTracking()
+        }
+    }
+
+    /// Drops visits older than `maxVisitAge`, so the next inside callback starts a new visit.
+    private func expireStaleVisits(now: Date = Date()) {
+        let stale = insideSince.filter { Self.isStaleVisit(since: $0.value, now: now) }.map(\.key)
+        guard !stale.isEmpty else { return }
+        for id in stale {
+            insideSince[id] = nil
+            dwellSent.remove(id)
+            dwellRetryAfter[id] = nil
+            dwellTasks.removeValue(forKey: id)?.cancel()
+        }
         saveState()
-        send(.dwell, for: fence)
-        updateDwellTracking()
+        log("expired stale visits: \(stale)")
+    }
+
+    static func isStaleVisit(since: Date, now: Date) -> Bool {
+        now.timeIntervalSince(since) > maxVisitAge
     }
 
     /// Foreground timer for dwell; background progress comes from location updates.
@@ -201,26 +255,45 @@ final class GeofenceManager: NSObject {
         return modes.contains("location")
     }
 
-    private func send(_ type: GeofenceEventType, for fence: Geofence) {
+    enum SendOutcome {
+        case sent
+        /// Not sent because of `cooldown_minutes`; counts as handled for this visit.
+        case skipped
+        case failed
+    }
+
+    private func send(_ type: GeofenceEventType, for fence: Geofence,
+                      completion: (@MainActor (SendOutcome) -> Void)? = nil) {
         let id = fence.identifier
         if let last = lastSent[id], let cooldown = fence.cooldownMinutes, cooldown > 0,
            Date().timeIntervalSince(last) < TimeInterval(cooldown * 60) {
             log("\(type.rawValue) for \(fence.displayName) skipped: cooldown \(cooldown)m")
+            completion?(.skipped)
             return
         }
-        guard let api else { log("\(type.rawValue) not sent: SDK not configured"); return }
+        guard let api else {
+            log("\(type.rawValue) not sent: SDK not configured")
+            completion?(.failed)
+            return
+        }
         lastSent[id] = Date()
         saveState()
         let location = manager.location
         log("sending \(type.rawValue) for \(fence.displayName)")
+        // Region events wake the app for only ~10s; ask for more time so the POST completes.
+        let backgroundTask = BackgroundTask(name: "GeoNest.\(type.rawValue)")
         Task { [weak self] in
+            defer { backgroundTask.end() }
             do {
                 try await api.sendEvent(fenceId: id, type: type, location: location)
+                self?.log("\(type.rawValue) for \(fence.displayName) sent")
+                completion?(.sent)
             } catch {
                 // Allow a retry on the next trigger instead of waiting out the cooldown.
                 self?.lastSent[id] = nil
                 self?.saveState()
                 self?.log("\(type.rawValue) for \(fence.displayName) failed: \(error)")
+                completion?(.failed)
             }
         }
     }
@@ -263,6 +336,7 @@ final class GeofenceManager: NSObject {
         insideSince = inside.mapValues(Date.init(timeIntervalSince1970:))
         lastSent = sent.mapValues(Date.init(timeIntervalSince1970:))
         dwellSent = Set(defaults.stringArray(forKey: Self.dwellSentKey) ?? [])
+        expireStaleVisits()
     }
 
     fileprivate func log(_ message: String) {
