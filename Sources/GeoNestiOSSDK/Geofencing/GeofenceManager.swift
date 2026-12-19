@@ -215,7 +215,8 @@ final class GeofenceManager: NSObject {
     /// Foreground timer for dwell; background progress comes from location updates.
     private func scheduleDwellCheck(_ fence: Geofence) {
         let id = fence.identifier
-        guard dwellTasks[id] == nil, !dwellSent.contains(id), let since = insideSince[id] else { return }
+        guard dwellTasks[id] == nil, !dwellSent.contains(id), !dwellInFlight.contains(id),
+              let since = insideSince[id] else { return }
         let required = TimeInterval(max(fence.dwellMinutes ?? 0, 0) * 60)
         let remaining = max(required - Date().timeIntervalSince(since), 0)
         log("dwell for \(fence.displayName) fires in \(Int(remaining))s")
