@@ -139,6 +139,8 @@ struct APIClient: Sendable {
         #if DEBUG
         print("[GeoNest] \(http.statusCode) \(path): \(String(decoding: data.prefix(500), as: UTF8.self))")
         #endif
+        // Status only; bodies can contain personal data and stay DEBUG-only.
+        geoNestLogger.notice("\(method, privacy: .public) \(path, privacy: .public) → \(http.statusCode)")
 
         guard (200..<300).contains(http.statusCode) else {
             throw GeoNestError.httpStatus(http.statusCode, body: String(decoding: data, as: UTF8.self))

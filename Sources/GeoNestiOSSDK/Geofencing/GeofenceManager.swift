@@ -340,9 +340,8 @@ final class GeofenceManager: NSObject {
     }
 
     fileprivate func log(_ message: String) {
-        #if DEBUG
-        print("[GeoNest] \(message)")
-        #endif
+        // Messages hold fence names/ids and event types only, no personal data.
+        geoNestLogger.notice("\(message, privacy: .public)")
     }
 }
 
