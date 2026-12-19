@@ -12,6 +12,8 @@ public enum GeoNestError: Error, Sendable {
     case notConfigured
     case invalidResponse
     case httpStatus(Int, body: String)
+    /// HTTP 2xx, but the backend answered `"success": false`.
+    case rejected(message: String)
 }
 
 /// Internal networking layer. Clients use `GeoNest`, never this type directly.
@@ -65,7 +67,15 @@ struct APIClient: Sendable {
             "longitude": location?.coordinate.longitude ?? 0,
             "occurred_at": formatter.string(from: Date()),
         ]
-        _ = try await send(path: Endpoint.event, method: "POST", body: body, asJSON: true)
+        let data = try await send(path: Endpoint.event, method: "POST", body: body, asJSON: true)
+        // The backend can answer 200 with `"success": false` (e.g. event not accepted),
+        // so check the flag instead of treating every 2xx as delivered.
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let message = json?["message"] as? String ?? ""
+        if let success = json?["success"] as? Bool, !success {
+            throw GeoNestError.rejected(message: message)
+        }
+        geoNestLogger.notice("event \(type.rawValue, privacy: .public) for fence \(fenceId, privacy: .public) accepted: \(message, privacy: .public)")
     }
 
     private func userFields(_ user: GeoNestUser) -> [String: Any] {
